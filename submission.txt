@@ -1,0 +1,456 @@
+﻿"""Health convergence of Hungary: Kitagawa decomposition GUI (Flet).
+
+Run:  python main.py
+
+Pick a comparator country. The app shows:
+  * the all-cause mortality-rate ratio Hungary/comparator in 2011 and 2019,
+  * the decomposition of its change into cause effects (sum Kp) and the composition effect (sum Kpp),
+  * a waterfall chart and a per-cause table (V0, V1, k, Kp, Kpp).
+
+=====================================================================================
+INTERPRETATION - Hungary vs Czechia (CZ), 2011 -> 2019
+(Eurostat hlth_cd_asdr2, age-standardised death rates per 100 000, both sexes)
+=====================================================================================
+All-cause ratio (sum of the 13 causes): V0 = 0.969 in 2011, V1 = 1.190 in 2019,
+k = +0.221. (Eurostat's own all-cause rates give 0.970 -> 1.189, so the 13
+causes cover total mortality almost completely.)
+
+So in 2011, Hungary's age-standardised mortality was about 3% *below* Czechia's,
+but in 2019 it was 19% *above* it. Measured by the ratio, Hungary did not converge
+towards Czechia: it diverged.
+
+Decomposition of k = +0.221:
+  * sum(Kp)  = +0.236  ->  the "true" change, 0.969 -> 1.205
+  * sum(Kpp) = -0.015  ->  composition effect
+The composition effect is negative, i.e. favourable for Hungary. Czechia's cause
+structure shifted away from circulatory diseases (Kpp = -0.099; its share of
+Czech mortality fell sharply). It shifted towards causes where Hungary's ratio
+is low: endocrine/metabolic (V 0.68-0.95), nervous system (0.57-0.68),
+genitourinary (0.51-0.60) and infectious (0.36-0.39). Weight also moved to
+causes where Hungary does badly, such as mental disorders (V 2.0-2.5) and
+respiratory diseases (Kpp about +0.018 each), but this only partly offsets the
+shift. So the real deterioration is slightly worse than the headline: about
+0.969 -> 1.205 rather than 0.969 -> 1.190.
+
+Which causes drive it (Kp, largest first):
+  * Circulatory system  Kp = +0.231 (V 0.88 -> 1.35). Almost the whole divergence.
+    Czechia's circulatory mortality fell sharply (716 -> 530); Hungary's rose (633 -> 715).
+  * Neoplasms           Kp = +0.015 (V 1.13 -> 1.20). Cancer mortality fell faster in Czechia.
+  * Respiratory system  Kp = +0.007 and Mental & behavioural Kp = +0.006 also add to divergence.
+  * Convergence came from endocrine/metabolic (-0.010, mostly because Czech diabetes-related
+    mortality rose), digestive (-0.006, falling Hungarian liver-disease mortality), nervous
+    system (-0.003) and external causes (-0.002). These are small compared with circulatory diseases.
+
+Caveat (checking the data): Eurostat flags Hungary's 2011-2013 values with "d"
+(definition differs). Hungary's all-cause rate jumps from 1292 (2012) to 1430
+(2013) while Czechia's stays flat, and the circulatory rise drives most of the
+result. A large part of the measured divergence is probably a break in
+Hungary's series (coding or methodology) rather than a real health deterioration. The
+2011 base year should be read with this in mind, and comparing against a later
+unflagged base year (e.g. 2013) would be a sensible robustness check.
+=====================================================================================
+"""
+
+import flet as ft
+
+from kitagawa.chart import CONVERGE, DIVERGE, TOTAL, waterfall_png
+from kitagawa.data import BASE_YEAR, REF_YEAR, complete_countries, load_rates
+from kitagawa.decomposition import Decomposition, decompose
+
+DEFAULT_COMPARATOR = "CZ"
+
+# Design tokens: one neutral surface, white cards, two ink levels.
+BG, CARD, BORDER = "#f6f6f4", "#ffffff", "#e7e6e2"
+INK, MUTED = "#1f1f1d", "#76756f"
+MAX_WIDTH = 1100
+
+
+def card(*controls: ft.Control, padding: int = 20, col=None) -> ft.Container:
+    """White rounded panel with a hairline border."""
+    return ft.Container(ft.Column(list(controls), spacing=12), padding=padding, bgcolor=CARD,
+                        border=ft.Border.all(1, BORDER), border_radius=14, col=col)
+
+
+def caption(text: str) -> ft.Text:
+    return ft.Text(text, size=12, color=MUTED)
+
+
+def stat(label: str, value: float, signed: bool = False) -> ft.Container:
+    """KPI tile: small label above a large number."""
+    text = f"{value:+.3f}" if signed else f"{value:.3f}"
+    return card(caption(label), ft.Text(text, size=26, weight=ft.FontWeight.W_600, color=INK),
+                padding=16, col={"xs": 6, "md": 2.4})
+
+
+def legend_item(color: str, label: str) -> ft.Row:
+    return ft.Row([ft.Container(width=10, height=10, bgcolor=color, border_radius=2), caption(label)],
+                  spacing=6, tight=True)
+
+
+def verdict(result: Decomposition) -> ft.Container:
+    """Pill stating in words whether Hungary converges."""
+    converging = result.change < 0
+    color = CONVERGE if converging else DIVERGE
+    word = "Converging" if converging else "Diverging"
+    return ft.Container(
+        ft.Text(f"{word}  Â·  ratio {result.v0:.2f} â†’ {result.v1:.2f}", size=12,
+                weight=ft.FontWeight.W_500, color=color),
+        padding=ft.Padding.symmetric(horizontal=12, vertical=6), border_radius=20,
+        bgcolor=ft.Colors.with_opacity(0.08, color))
+
+
+def cause_table(result: Decomposition) -> ft.DataTable:
+    """Per-cause results, sorted from strongest convergence to strongest divergence."""
+    def num(v: float, signed: bool = True, bold: bool = False) -> ft.DataCell:
+        return ft.DataCell(ft.Text(f"{v:+.4f}" if signed else f"{v:.3f}", color=INK,
+                                   weight=ft.FontWeight.W_600 if bold else None,
+                                   font_family="Consolas"))
+
+    rows = [ft.DataRow([ft.DataCell(ft.Text(c.label, color=INK)),
+                        num(c.v0, False), num(c.v1, False), num(c.k), num(c.kp), num(c.kpp)])
+            for c in sorted(result.causes, key=lambda c: c.kp)]
+    rows.append(ft.DataRow([ft.DataCell(ft.Text("Total", weight=ft.FontWeight.W_600, color=INK)),
+                            num(result.v0, False, True), num(result.v1, False, True),
+                            num(result.change, bold=True), num(result.cause_effect, bold=True),
+                            num(result.composition_effect, bold=True)]))
+    headers = ["Cause of death", f"V {BASE_YEAR}", f"V {REF_YEAR}", "k", "Kp", "Kpp"]
+    return ft.DataTable(
+        columns=[ft.DataColumn(ft.Text(h, size=12, color=MUTED), numeric=i > 0) for i, h in enumerate(headers)],
+        rows=rows, column_spacing=32, heading_row_height=36, data_row_min_height=34, data_row_max_height=34,
+        divider_thickness=0.5, horizontal_lines=ft.BorderSide(0.5, BORDER))
+
+
+def main(page: ft.Page):
+    page.title = "Hungary health convergence"
+    page.theme_mode = ft.ThemeMode.LIGHT
+    page.theme = ft.Theme(color_scheme_seed=CONVERGE)
+    page.bgcolor = BG
+    page.padding = 0
+    page.scroll = ft.ScrollMode.AUTO
+    page.window.width, page.window.height = 1200, 900
+
+    content = ft.Column(spacing=16)
+    picker = ft.Dropdown(label="Compare with", width=260, enable_filter=True, editable=True,
+                         dense=True, filled=True, fill_color=CARD)
+    state = {"rates": {}, "names": {}}
+
+    def render(result: Decomposition, country: str) -> list[ft.Control]:
+        """All result widgets for one comparator."""
+        return [
+            ft.Row([verdict(result),
+                    caption(f"Eurostat all-cause ratio: {result.v0_reported:.3f} â†’ {result.v1_reported:.3f}")],
+                   spacing=16, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ft.ResponsiveRow([
+                stat(f"Ratio {BASE_YEAR}", result.v0),
+                stat(f"Ratio {REF_YEAR}", result.v1),
+                stat("Total change  k", result.change, signed=True),
+                stat("Cause effects  Î£Kp", result.cause_effect, signed=True),
+                stat("Composition  Î£Kpp", result.composition_effect, signed=True),
+            ], spacing=12, run_spacing=12),
+            card(
+                ft.Row([ft.Text(f"Decomposition, Hungary vs {country}", size=16,
+                                weight=ft.FontWeight.W_600, color=INK),
+                        ft.Row([legend_item(CONVERGE, "Convergence"), legend_item(DIVERGE, "Divergence"),
+                                legend_item(TOTAL, "Ratio")], spacing=16)],
+                       alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                ft.Image(src=waterfall_png(result), fit=ft.BoxFit.CONTAIN),
+            ),
+            card(ft.Text("By cause of death", size=16, weight=ft.FontWeight.W_600, color=INK),
+                 ft.Row([cause_table(result)], scroll=ft.ScrollMode.AUTO)),
+        ]
+
+    def show(_=None):
+        if picker.value:
+            geo = picker.value
+            content.controls = render(decompose(state["rates"]["HU"], state["rates"][geo]), state["names"][geo])
+            page.update()
+
+    def load(refresh: bool = False):
+        try:
+            state["rates"], state["names"] = load_rates(refresh)
+        except Exception as exc:  # network or parsing problem -> show it, keep the app alive
+            content.controls = [ft.Text(f"Could not load Eurostat data: {exc}", color=DIVERGE)]
+            page.update()
+            return
+        countries = complete_countries(state["rates"], state["names"])
+        picker.options = [ft.DropdownOption(key=g, text=n)
+                          for g, n in sorted(countries.items(), key=lambda kv: kv[1])]
+        if picker.value not in countries:
+            picker.value = DEFAULT_COMPARATOR if DEFAULT_COMPARATOR in countries else next(iter(countries))
+        show()
+
+    picker.on_select = show
+    header = ft.Row([
+        ft.Column([
+            caption(f"EUROSTAT Â· AGE-STANDARDISED MORTALITY Â· {BASE_YEAR} â†’ {REF_YEAR}"),
+            ft.Text("Is Hungary converging?", size=30, weight=ft.FontWeight.W_700, color=INK),
+            caption("Ratio of death rates, Hungary / comparator. Negative change = Hungary is catching up."),
+        ], spacing=4),
+        ft.Row([picker, ft.IconButton(ft.Icons.REFRESH, tooltip="Re-download Eurostat data",
+                                      icon_color=MUTED, on_click=lambda _: load(True))], spacing=4),
+    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.END, wrap=True)
+
+    page.add(ft.Container(
+        ft.Container(ft.Column([header, ft.Container(height=8), content], spacing=16),
+                     width=MAX_WIDTH, padding=ft.Padding.symmetric(horizontal=8, vertical=32)),
+        alignment=ft.Alignment.TOP_CENTER,
+    ))
+    load()
+
+
+if __name__ == "__main__":
+    ft.run(main)
+"""Download and cache Eurostat age-standardised death rates (dataset hlth_cd_asdr2).
+
+Rates are per 100 000 inhabitants, both sexes, all ages, national level.
+The result is a nested dict:  rates[geo][cause_code][year] -> float
+"""
+
+import json
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlencode
+
+BASE_YEAR, REF_YEAR = "2011", "2019"
+INVESTIGATED = "HU"
+
+API_URL = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/hlth_cd_asdr2"
+CACHE_FILE = Path(__file__).resolve().parent.parent / "data" / "hlth_cd_asdr2.json"
+
+# All-cause total. Eurostat reports it under "A-R_V-Y" in some years and
+# "TOTAL" in others, so both codes are downloaded and merged into ALL_CAUSES.
+ALL_CAUSES = "A-R_V-Y"
+_ALL_CAUSES_ALIASES = ("A-R_V-Y", "TOTAL")
+
+# The 13 Level 1 causes of death (ICD-10 chapters) used in the decomposition.
+# Edit this mapping if your Eurostat selection uses a different set of causes.
+CAUSES = {
+    "A_B": "Infectious & parasitic",
+    "C00-D48": "Neoplasms",
+    "E": "Endocrine & metabolic",
+    "F": "Mental & behavioural",
+    "G_H": "Nervous system",
+    "I": "Circulatory system",
+    "J": "Respiratory system",
+    "K": "Digestive system",
+    "M": "Musculoskeletal",
+    "N": "Genitourinary",
+    "Q": "Congenital malformations",
+    "R": "Ill-defined causes",
+    "V01-Y89": "External causes",
+}
+
+
+def _download() -> dict:
+    """Query the Eurostat JSON-stat API for every country, both years, 14 rates."""
+    params = [("format", "JSON"), ("lang", "EN"), ("unit", "RT"), ("sex", "T"),
+              ("age", "TOTAL"), ("geoLevel", "country"),
+              ("time", BASE_YEAR), ("time", REF_YEAR)]
+    params += [("icd10", code) for code in (*_ALL_CAUSES_ALIASES, *CAUSES)]
+    with urllib.request.urlopen(f"{API_URL}?{urlencode(params)}", timeout=60) as resp:
+        return json.load(resp)
+
+
+def _parse(jsonstat: dict) -> tuple[dict, dict]:
+    """Turn the flat JSON-stat value array into rates[geo][cause][year] and geo names."""
+    dims, sizes = jsonstat["id"], jsonstat["size"]
+    index = {d: jsonstat["dimension"][d]["category"]["index"] for d in dims}
+    names = jsonstat["dimension"]["geo"]["category"]["label"]
+
+    # Strides of the row-major value array: position = sum(index_i * stride_i).
+    strides = [1] * len(dims)
+    for i in range(len(dims) - 2, -1, -1):
+        strides[i] = strides[i + 1] * sizes[i + 1]
+
+    def value(**coords):
+        pos = sum(index[d][coords[d]] * s for d, s in zip(dims, strides) if d in coords)
+        return jsonstat["value"].get(str(pos))
+
+    rates = {}
+    for geo in index["geo"]:
+        rates[geo] = {}
+        for year in (BASE_YEAR, REF_YEAR):
+            totals = [value(icd10=c, geo=geo, time=year) for c in _ALL_CAUSES_ALIASES]
+            rates[geo].setdefault(ALL_CAUSES, {})[year] = next((t for t in totals if t is not None), None)
+            for cause in CAUSES:
+                rates[geo].setdefault(cause, {})[year] = value(icd10=cause, geo=geo, time=year)
+    return rates, names
+
+
+def load_rates(refresh: bool = False) -> tuple[dict, dict]:
+    """Return (rates, country_names). Uses the local cache unless refresh=True."""
+    if refresh or not CACHE_FILE.exists():
+        CACHE_FILE.parent.mkdir(exist_ok=True)
+        CACHE_FILE.write_text(json.dumps(_download()), encoding="utf-8")
+    return _parse(json.loads(CACHE_FILE.read_text(encoding="utf-8")))
+
+
+def complete_countries(rates: dict, names: dict) -> dict:
+    """Countries (other than Hungary) with all 14 rates for both years.
+
+    Rates must be positive: a zero rate (tiny countries, rare causes) makes the
+    ratio Investigated / Comparator undefined.
+    """
+    return {
+        geo: names[geo]
+        for geo, by_cause in rates.items()
+        if geo != INVESTIGATED
+        and all(v is not None and v > 0 for years in by_cause.values() for v in years.values())
+    }
+"""Health convergence measure and its Kitagawa decomposition.
+
+Subscript 0 = base year (2011), 1 = reference year (2019).
+    V = Investigated / Comparator            (mortality-rate ratio)
+    k = V1 - V0                              (convergence; negative = Hungary catching up)
+    w = Comparator / sum(Comparator)          (cause weight in the comparator's mortality)
+    Kp  = mean(w0 * k, w1 * k)               (cause-specific contribution)
+    Kpp = mean((w1 - w0) * V0, (w1 - w0) * V1)  (composition effect of that cause)
+
+Because the all-cause ratio equals sum(w * V), the identity
+    V1_total - V0_total = sum(Kp) + sum(Kpp)
+holds exactly when the totals are taken as the sum of the 13 causes.
+"""
+
+from dataclasses import dataclass
+
+from .data import ALL_CAUSES, BASE_YEAR, CAUSES, REF_YEAR
+
+
+@dataclass
+class CauseResult:
+    code: str
+    label: str
+    v0: float
+    v1: float
+    k: float
+    kp: float
+    kpp: float
+
+
+@dataclass
+class Decomposition:
+    causes: list[CauseResult]
+    v0: float              # all-cause ratio, base year (sum of the 13 causes)
+    v1: float              # all-cause ratio, reference year (sum of the 13 causes)
+    v0_reported: float     # same ratio from Eurostat's own all-cause rate
+    v1_reported: float
+
+    @property
+    def change(self) -> float:
+        return self.v1 - self.v0
+
+    @property
+    def cause_effect(self) -> float:
+        """sum(Kp): the 'true' change, net of shifts in the cause structure."""
+        return sum(c.kp for c in self.causes)
+
+    @property
+    def composition_effect(self) -> float:
+        """sum(Kpp): change caused only by the changing mix of causes."""
+        return sum(c.kpp for c in self.causes)
+
+
+def decompose(investigated: dict, comparator: dict) -> Decomposition:
+    """Kitagawa decomposition of rates[cause][year] dicts (Hungary vs comparator)."""
+    y0, y1 = BASE_YEAR, REF_YEAR
+    comp_sum0 = sum(comparator[c][y0] for c in CAUSES)
+    comp_sum1 = sum(comparator[c][y1] for c in CAUSES)
+    inv_sum0 = sum(investigated[c][y0] for c in CAUSES)
+    inv_sum1 = sum(investigated[c][y1] for c in CAUSES)
+
+    results = []
+    for code, label in CAUSES.items():
+        v0 = investigated[code][y0] / comparator[code][y0]
+        v1 = investigated[code][y1] / comparator[code][y1]
+        k = v1 - v0
+        w0 = comparator[code][y0] / comp_sum0
+        w1 = comparator[code][y1] / comp_sum1
+        kp = (w0 * k + w1 * k) / 2
+        kpp = ((w1 * v0 - w0 * v0) + (w1 * v1 - w0 * v1)) / 2
+        results.append(CauseResult(code, label, v0, v1, k, kp, kpp))
+
+    return Decomposition(
+        causes=results,
+        v0=inv_sum0 / comp_sum0,
+        v1=inv_sum1 / comp_sum1,
+        v0_reported=investigated[ALL_CAUSES][y0] / comparator[ALL_CAUSES][y0],
+        v1_reported=investigated[ALL_CAUSES][y1] / comparator[ALL_CAUSES][y1],
+    )
+"""Waterfall chart of the decomposition, rendered with matplotlib to PNG bytes.
+
+Horizontal layout: read top to bottom, starting at the 2011 ratio. Each cause
+moves the ratio by its Kp. A subtotal shows the ratio net of composition, then
+the composition effect (sum Kpp) moves it to the 2019 ratio.
+"""
+
+import io
+
+import matplotlib
+
+matplotlib.use("Agg")  # off-screen rendering; Flet displays the PNG
+import matplotlib.pyplot as plt
+
+from .data import BASE_YEAR, REF_YEAR
+from .decomposition import Decomposition
+
+CONVERGE = "#2a78d6"   # ratio falls -> Hungary catches up
+DIVERGE = "#d6453d"    # ratio rises -> Hungary falls behind
+TOTAL = "#b9b8b2"
+INK = "#1f1f1d"
+MUTED = "#76756f"
+GRID = "#ecebe7"
+
+plt.rcParams.update({"font.family": ["Segoe UI", "Arial", "DejaVu Sans"],
+                     "font.size": 9})
+
+
+def waterfall_png(result: Decomposition) -> bytes:
+    # Each item: (label, value, is_total). Totals stand on the axis floor, steps float.
+    items = [(f"{BASE_YEAR} ratio", result.v0, True)]
+    items += [(c.label, c.kp, False) for c in sorted(result.causes, key=lambda c: abs(c.kp), reverse=True)]
+    items += [("Net of composition", result.v0 + result.cause_effect, True),
+              ("Composition effect", result.composition_effect, False),
+              (f"{REF_YEAR} ratio", result.v1, True)]
+
+    starts, widths, colors, texts = [], [], [], []
+    level = 0.0
+    for _, value, is_total in items:
+        if is_total:
+            level = value
+            starts.append(0.0), widths.append(value), colors.append(TOTAL)
+            texts.append(f"{value:.3f}")
+        else:
+            starts.append(min(level, level + value)), widths.append(abs(value))
+            colors.append(DIVERGE if value > 0 else CONVERGE)
+            texts.append(f"{value:+.4f}")
+            level += value
+
+    # Zoom the x axis onto the range the bars move through (a ratio never starts at 0).
+    lo = min([s for s, (_, _, t) in zip(starts, items) if not t] + [result.v0, result.v1])
+    hi = max(s + w for s, w in zip(starts, widths))
+    pad = (hi - lo) * 0.12 or 0.01
+
+    fig, ax = plt.subplots(figsize=(10, 6.2), dpi=120)
+    y = range(len(items))
+    ax.barh(y, widths, left=starts, color=colors, height=0.62)
+    for i, (s, w, t) in enumerate(zip(starts, widths, texts)):
+        ax.text(s + w + pad * 0.06, i, t, va="center", fontsize=8.5, color=MUTED)
+
+    ax.set_yticks(list(y), [label for label, _, _ in items], color=INK)
+    for tick, (_, _, is_total) in zip(ax.get_yticklabels(), items):
+        tick.set_fontweight("bold" if is_total else "normal")
+    ax.invert_yaxis()
+    ax.set_xlim(lo - pad, hi + pad * 1.5)
+    ax.set_xlabel("Mortality-rate ratio, Hungary / comparator", color=MUTED)
+    ax.tick_params(axis="x", colors=MUTED, length=0)
+    ax.tick_params(axis="y", length=0, pad=8)
+    ax.grid(axis="x", color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    fig.tight_layout()
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", facecolor="white")
+    plt.close(fig)
+    return buf.getvalue()
